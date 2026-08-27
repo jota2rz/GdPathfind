@@ -1,5 +1,9 @@
 # GdPathfind
 
+Geo A* is very expensive and should not be used.
+This is a proof of concept, not suitable for a Public Server.
+Use it to learn on how to hook functions without modifying the original binary.
+
 In-process geo pathfinding for Glory Days `L2Server.exe`. It does **not**
 replace or unload `pathnode.bin`.
 
