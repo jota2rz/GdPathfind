@@ -13,6 +13,7 @@
  *   GeoPathFindAction=true    (NPC/attack / CMoveToTargetAction)
  *   PathFindBudget=15000
  *   WallClearance=24
+ *   GeoPathFindLog=0          (CLog::Add; console + L2LogD log\system)
  *
  * Lookahead: CMoveAction::SetMoving (RVA 0x3C2303) used to repath only at
  * dist^2 <= 1.0. That arrives, stops, then FindPath. The compare is replaced
@@ -31,12 +32,15 @@
  * Skill/attack LOS is CWorldPlaneCollision::CheckCollision (mesh), not geo.
  * Geo can chord through a building the mesh still blocks — NeedMove must
  * not stop, and FindPath must not return 0, until the mesh ray is clear.
+ * Attack uses a chest-height (SIGHT_Z) thin ray so a slope between the
+ * pawn and the NPC is not treated as a clear shot.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 #include <math.h>
 
 #if defined(_MSC_VER)
@@ -56,7 +60,7 @@
 #define STOLEN             16
 #define MAX_STRAIGHT       8192.0
 #define UP_STEP            16
-#define DOWN_STEP          96
+#define DOWN_STEP          32
 #define MAX_NODES          16384
 #define HEAP_CAP           65536
 #define PATH_CAP           4096
@@ -84,7 +88,10 @@
 #define RVA_NEEDMOVE           0x3C19C0u
 #define STOLEN_NEED            18
 #define RVA_CHECKCOLLISION     0x6CBC54u
+#define RVA_CLOG_ADD           0x371ACCu /* CLog::Add(LogType, wchar_t *, ...) */
 #define VA_WORLDPLANE          0x2E1F10C0ull
+#define VA_CLOG                0x0DE3B340ull
+#define LOG_IN                 0 /* console + L2LogD CLogCli (log\system) */
 /* FindPath callers (RVA). Click vs NPC/attack is which SetMoving called us. */
 #define RVA_MOVEACTION_LO      0x3C2100u
 #define RVA_MOVEACTION_HI      0x3C2918u
@@ -101,12 +108,23 @@
 #define LEAD_MS            150
 #define MIN_TICK_MS        100
 #define ARRIVED            16.0
+#define CLOSE_DIST         96.0
+#define HOP_MAX            256.0
+#define HOP_DETOUR         48.0
+#define HOP_GRADE          0.70 /* tan(35°); UE2 MINFLOORZ 0.7 ≈ 45° */
+#define FAIL_MS            1000
 #define CORNER_SKIP        32.0
 #define LOS_CLOSE          8.0
 #define STICK_CAP          64
-#define STICK_PATH         128
+#define STICK_PATH         1024
 #define STICK_PASS         32.0
 #define SIDE_HOP           48.0
+/* Chest-height mesh ray for bow/skill LOS. Feet-to-feet clips a slope. */
+#define SIGHT_Z            40.0
+/* Geo A* is local. Longer clicks use pathnode (17:22 5km clicks burned
+ * 150–278ms × many retries then 4s stuck). */
+#define GEO_RANGE          1536.0
+#define LOCAL_ASTAR        2500
 
 typedef struct {
     double x, y, z;
@@ -130,6 +148,7 @@ typedef void (FASTCALL *CalcMidDest_fn)(
 
 typedef unsigned char (FASTCALL *NeedMove_fn)(void *creature, void *target,
                                               double range);
+typedef void (*CLogAdd_fn)(void *self, int type, const wchar_t *fmt, ...);
 
 typedef FVector *(FASTCALL *GetPos_fn)(void *obj, FVector *out);
 
@@ -163,16 +182,30 @@ static unsigned char g_tramp_need[STOLEN_NEED + 16];
 static MoveStraight3_fn g_ms;
 static GetMgr_fn g_getmgr;
 static CheckCollision_fn g_checkcol;
+static CLogAdd_fn g_clog_add;
 static DWORD g_tls_idx = TLS_OUT_OF_INDEXES;
 static volatile LONG g_ready;
 static HINSTANCE g_self;
 static uintptr_t g_image;
 static int g_click = 1;
 static int g_action = 1;
+static int g_npc_geo;
 static int g_budget = 8000;
+static int g_npc_budget = 2000;
 static int g_clearance = CLEARANCE;
 static double g_fat = FAT;
 static int g_log;
+static LARGE_INTEGER g_qpfreq;
+static volatile LONG g_pf_n;
+static volatile LONG g_pf_slow;
+static volatile LONG g_pf_astar_n;
+static volatile LONG g_pf_max_us;
+static volatile LONG g_pf_astar_max_us;
+static volatile LONG g_pf_user;
+static volatile LONG g_pf_npc;
+static volatile LONG64 g_pf_sum_us;
+static volatile LONG64 g_pf_astar_sum_us;
+static DWORD g_pf_flush_tick;
 static wchar_t g_host[64];
 static unsigned char g_want_sha[32];
 static int g_have_sha;
@@ -189,6 +222,7 @@ typedef struct {
     double hx, hy;
     int side;
     int valid;
+    DWORD block_until;
 } Stick;
 
 static Stick g_stick[STICK_CAP];
@@ -309,6 +343,159 @@ static int creature_id(void *obj)
     return ((int (FASTCALL *)(void *))vt[0xB8 / 8])(obj);
 }
 
+/* Same vt+0x168 IsUser that CMoveToTargetAction uses. */
+static int creature_is_user(void *obj)
+{
+    void **vt;
+    if (!obj)
+        return 0;
+    vt = *(void ***)obj;
+    if (!vt || !vt[0x168 / 8])
+        return 0;
+    return ((unsigned char (FASTCALL *)(void *))vt[0x168 / 8])(obj) ? 1 : 0;
+}
+
+static int creature_log_id(void *obj)
+{
+    int id = creature_id(obj);
+    if (id)
+        return id;
+    if (!obj)
+        return 0;
+    return (int)((uintptr_t)obj >> 4);
+}
+
+static long qpc_us(const LARGE_INTEGER *a, const LARGE_INTEGER *b)
+{
+    double dt;
+    if (!g_qpfreq.QuadPart)
+        return 0;
+    dt = (double)(b->QuadPart - a->QuadPart) * 1000000.0 /
+         (double)g_qpfreq.QuadPart;
+    if (dt < 0.0)
+        return 0;
+    if (dt > 2000000000.0)
+        return 2000000000;
+    return (long)dt;
+}
+
+static void pf_max(volatile LONG *slot, LONG v)
+{
+    LONG cur;
+    do {
+        cur = *slot;
+        if (v <= cur)
+            return;
+    } while (InterlockedCompareExchange(slot, v, cur) != cur);
+}
+
+static void clog_print(const wchar_t *msg)
+{
+    if (!g_clog_add || !msg || !msg[0])
+        return;
+    g_clog_add((void *)(uintptr_t)VA_CLOG, LOG_IN, L"%s", msg);
+}
+
+static void pf_note(void *creature, const wchar_t *kind, int ret, long tot_us,
+                    long astar_us, int expn, int pathn, int action,
+                    const FVector *start, const FVector *dest, const FVector *hop)
+{
+    wchar_t buf[512];
+    LONG n;
+    DWORD now;
+    int user, slow, detail, id;
+    int dx, dy;
+    long dxy, hxy;
+
+    if (!g_log)
+        return;
+    if (!kind)
+        kind = L"?";
+    user = creature_is_user(creature);
+    if (user)
+        InterlockedIncrement(&g_pf_user);
+    else
+        InterlockedIncrement(&g_pf_npc);
+    n = InterlockedIncrement(&g_pf_n);
+    InterlockedAdd64(&g_pf_sum_us, tot_us);
+    pf_max(&g_pf_max_us, tot_us);
+    if (astar_us > 0) {
+        InterlockedIncrement(&g_pf_astar_n);
+        InterlockedAdd64(&g_pf_astar_sum_us, astar_us);
+        pf_max(&g_pf_astar_max_us, astar_us);
+    }
+    slow = (tot_us >= 2000 || astar_us >= 1000 ||
+            (expn > 0 && expn >= g_budget));
+    if (slow)
+        InterlockedIncrement(&g_pf_slow);
+    /* Fast NPC ticks are noise. Every user hop (except open-field
+     * straight) plus any slow search — that is weave / budget. */
+    detail = slow || (user && kind[0] &&
+                      wicmp(kind, L"straight") != 0 &&
+                      wicmp(kind, L"stock") != 0 &&
+                      wicmp(kind, L"none") != 0);
+    if (detail) {
+        id = creature_log_id(creature);
+        dxy = 0;
+        hxy = 0;
+        if (start && dest) {
+            dx = (int)(dest->x - start->x);
+            dy = (int)(dest->y - start->y);
+            dxy = (long)(sqrt((double)dx * (double)dx + (double)dy * (double)dy) + 0.5);
+        }
+        if (start && hop && ret != 2) {
+            dx = (int)(hop->x - start->x);
+            dy = (int)(hop->y - start->y);
+            hxy = (long)(sqrt((double)dx * (double)dx + (double)dy * (double)dy) + 0.5);
+        }
+        if (start && dest && hop && ret != 2) {
+            swprintf(buf, 512,
+                     L"GdPathfind: %s %s %s id=%d ret=%d tot=%ldus astar=%ldus "
+                     L"exp=%d path=%d d=%ld hd=%ld from=%d,%d,%d dest=%d,%d,%d "
+                     L"hop=%d,%d,%d",
+                     kind, user ? L"user" : L"npc",
+                     action ? L"atk" : L"click", id, ret, tot_us, astar_us,
+                     expn, pathn, dxy, hxy,
+                     (int)start->x, (int)start->y, (int)start->z,
+                     (int)dest->x, (int)dest->y, (int)dest->z,
+                     (int)hop->x, (int)hop->y, (int)hop->z);
+        } else if (start && dest) {
+            swprintf(buf, 512,
+                     L"GdPathfind: %s %s %s id=%d ret=%d tot=%ldus astar=%ldus "
+                     L"exp=%d path=%d d=%ld from=%d,%d,%d dest=%d,%d,%d",
+                     kind, user ? L"user" : L"npc",
+                     action ? L"atk" : L"click", id, ret, tot_us, astar_us,
+                     expn, pathn, dxy,
+                     (int)start->x, (int)start->y, (int)start->z,
+                     (int)dest->x, (int)dest->y, (int)dest->z);
+        } else {
+            swprintf(buf, 512,
+                     L"GdPathfind: %s %s ret=%d tot=%ldus astar=%ldus exp=%d",
+                     kind, user ? L"user" : L"npc", ret, tot_us, astar_us, expn);
+        }
+        clog_print(buf);
+    }
+    now = GetTickCount();
+    if (n == 1)
+        g_pf_flush_tick = now;
+    if ((n % 50) != 0 && now - g_pf_flush_tick < 5000)
+        return;
+    g_pf_flush_tick = now;
+    {
+        LONG nn = g_pf_n, na = g_pf_astar_n, ns = g_pf_slow;
+        LONG nuser = g_pf_user, nnpc = g_pf_npc;
+        LONG mx = g_pf_max_us, amx = g_pf_astar_max_us;
+        LONG64 sum = g_pf_sum_us, asum = g_pf_astar_sum_us;
+        long avg = nn ? (long)(sum / nn) : 0;
+        long aavg = na ? (long)(asum / na) : 0;
+        swprintf(buf, 512,
+                 L"GdPathfind: n=%ld avg=%ldus max=%ldus astar_n=%ld "
+                 L"astar_avg=%ldus astar_max=%ldus slow=%ld user=%ld npc=%ld",
+                 nn, avg, mx, na, aavg, amx, ns, nuser, nnpc);
+        clog_print(buf);
+    }
+}
+
 static int world_blocks(void *creature, const FVector *a, const FVector *b,
                         double dest_r);
 
@@ -403,6 +590,36 @@ static int step_ok(void *geo, const FVector *from, int ngx, int ngy, FVector *to
     return 1;
 }
 
+/* Dest sits closer to a geo wall than WallClearance. Probes 8 dirs. */
+static int wall_within_clearance(void *geo, const FVector *p)
+{
+    const int dx8[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+    const int dy8[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+    FVector to, last;
+    double cap, dx, dy, lim;
+    int i;
+
+    if (!geo || !p || g_clearance < 1)
+        return 0;
+    cap = (double)g_clearance;
+    lim = cap - 2.0;
+    if (lim < 4.0)
+        lim = 4.0;
+    for (i = 0; i < 8; i++) {
+        to = *p;
+        to.x += (double)dx8[i] * cap;
+        to.y += (double)dy8[i] * cap;
+        last = to;
+        if (!move3(geo, p, &to, cap + 8.0, &last))
+            return 1;
+        dx = last.x - p->x;
+        dy = last.y - p->y;
+        if (dx * dx + dy * dy < lim * lim)
+            return 1;
+    }
+    return 0;
+}
+
 static void heap_push(Scratch *s, int i)
 {
     int n;
@@ -465,11 +682,11 @@ static Scratch *scratch_get(void)
 }
 
 static int fill_path(Scratch *s, const FVector *start, const FVector *dest,
-                    int sgx, int sgy, int goal, int append_dest)
+                    int sgx, int sgy, int goal, int append_dest, int wall_dest)
 {
     int chain[PATH_CAP];
     int cn = 0, u = goal, k, n;
-    int tgx, tgy, skip_close;
+    int tgx, tgy, skip_close, near_cells;
     if (!s || goal < 0)
         return 0;
     while (u >= 0 && cn < PATH_CAP) {
@@ -483,26 +700,49 @@ static int fill_path(Scratch *s, const FVector *start, const FVector *dest,
     /* Short wrap-around (click just past a wall) has few cells. Skipping
      * the first of them leaves [start, dest] and walks through the wall. */
     skip_close = (cn > 6);
+    near_cells = (g_clearance + 15) >> 4;
+    if (near_cells < 1)
+        near_cells = 1;
     s->path[0] = *start;
     n = 1;
-    for (k = cn - 2; k >= 0 && n < PATH_CAP - 1; k--) {
-        Node *nd = &s->nodes[chain[k]];
-        int adx, ady, off;
-        adx = nd->gx - sgx;
-        if (adx < 0)
-            adx = -adx;
-        ady = nd->gy - sgy;
-        if (ady < 0)
-            ady = -ady;
-        if (skip_close && n == 1 && adx + ady < 2 && k > 0)
-            continue;
-        off = g_clearance;
-        if (chebyshev(nd->gx, nd->gy, tgx, tgy) <= 2)
-            off = 0;
-        s->path[n].x = (double)(cx_of(nd->gx) + nd->ox * off);
-        s->path[n].y = (double)(cy_of(nd->gy) + nd->oy * off);
-        s->path[n].z = (double)nd->z;
-        n++;
+    {
+        int sox = 0, soy = 0;
+        for (k = cn - 2; k >= 0 && n < PATH_CAP - 1; k--) {
+            Node *nd = &s->nodes[chain[k]];
+            int adx, ady, off, nx, ny;
+            adx = nd->gx - sgx;
+            if (adx < 0)
+                adx = -adx;
+            ady = nd->gy - sgy;
+            if (ady < 0)
+                ady = -ady;
+            if (skip_close && n == 1 && adx + ady < 2 && k > 0)
+                continue;
+            off = g_clearance;
+            if (chebyshev(nd->gx, nd->gy, tgx, tgy) <= near_cells)
+                off = 0;
+            /* Click on a wall edge: the last hop must not be pushed off dest. */
+            if (wall_dest && k == 0)
+                off = 0;
+            nx = nd->ox;
+            ny = nd->oy;
+            /* Keep one wall-push side along the polyline. Flipping ox/oy
+             * every few cells is the wall weave. */
+            if (sox || soy) {
+                if ((nx == 0 && ny == 0) || nx * sox + ny * soy < 0) {
+                    nx = sox;
+                    ny = soy;
+                }
+            }
+            if (nx || ny) {
+                sox = nx;
+                soy = ny;
+            }
+            s->path[n].x = (double)(cx_of(nd->gx) + nx * off);
+            s->path[n].y = (double)(cy_of(nd->gy) + ny * off);
+            s->path[n].z = (double)nd->z;
+            n++;
+        }
     }
     if (append_dest && n < PATH_CAP)
         s->path[n++] = *dest;
@@ -542,7 +782,7 @@ static int astar(void *geo, const FVector *start, const FVector *dest,
     Scratch *s = scratch_get();
     int sgx = gx_of((int)start->x), sgy = gy_of((int)start->y);
     int tgx = gx_of((int)dest->x), tgy = gy_of((int)dest->y);
-    int i, goal = -1, nwall = 0;
+    int i, goal = -1, nwall = 0, reached = 0;
     int wallx[WALL_CAP], wally[WALL_CAP];
     const int dx8[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
     const int dy8[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
@@ -590,11 +830,14 @@ static int astar(void *geo, const FVector *start, const FVector *dest,
         }
         if (un->gx == tgx && un->gy == tgy) {
             goal = u;
+            reached = 1;
             break;
         }
         /* Thin LOS from the start-side of a post chords along its face.
-         * Finish only when dest is fat-clear from here. */
-        {
+         * Finish only when dest is fat-clear from here. Skip this while
+         * hugging a wall — dest is almost never fat-clear, and the extra
+         * rays dominate the budget. */
+        if (un->ox == 0 && un->oy == 0) {
             int adx = un->gx - sgx, ady = un->gy - sgy;
             if (adx < 0)
                 adx = -adx;
@@ -604,6 +847,7 @@ static int astar(void *geo, const FVector *start, const FVector *dest,
                 fat_los(geo, &from, dest) &&
                 !world_blocks(creature, &from, dest, 16.0)) {
                 goal = u;
+                reached = 1;
                 break;
             }
         }
@@ -629,6 +873,13 @@ static int astar(void *geo, const FVector *start, const FVector *dest,
             if (px < -1) px = -1;
             if (py > 1) py = 1;
             if (py < -1) py = -1;
+            if (u != 0 && (un->ox || un->oy)) {
+                if ((px == 0 && py == 0) ||
+                    px * un->ox + py * un->oy < 0) {
+                    px = un->ox;
+                    py = un->oy;
+                }
+            }
             for (i = 0; i < 8; i++) {
                 int ngx, ngy, v, dz, diag;
                 float ng;
@@ -678,7 +929,10 @@ static int astar(void *geo, const FVector *start, const FVector *dest,
         goal = best_progress(s, sgx, sgy, tgx, tgy);
     if (goal < 0)
         return 0;
-    return fill_path(s, start, dest, sgx, sgy, goal, 1);
+    /* Partial A* used to append dest anyway. continue_path then walked
+     * that fake tail downhill (16:05 path=145 after exp=15000). */
+    return fill_path(s, start, dest, sgx, sgy, goal, reached,
+                     wall_within_clearance(geo, dest));
 }
 
 static double dist2xy(const FVector *a, const FVector *b)
@@ -687,7 +941,7 @@ static double dist2xy(const FVector *a, const FVector *b)
     return dx * dx + dy * dy;
 }
 
-/* Mesh ray used by SetMoving / skills. Hit within dest_r of dest is the
+/* Mesh ray used by SetMoving / walk hops. Hit within dest_r of dest is the
  * target body (or the hop point), not a wall. */
 static int world_blocks(void *creature, const FVector *a, const FVector *b,
                         double dest_r)
@@ -711,6 +965,111 @@ static int world_blocks(void *creature, const FVector *a, const FVector *b,
     return 1;
 }
 
+/* Hop issuance. world_blocks slack 16 treated a lip hit 10–15u before dest
+ * as "arrived" — close hop onto -114728,256920,-1136 then client snap. */
+static int mesh_clips(void *creature, const FVector *a, const FVector *b)
+{
+    FVector hit;
+    double r, dz;
+    int id;
+
+    if (!g_checkcol || !creature || !a || !b)
+        return 0;
+    r = creature_radius(creature);
+    if (r < 28.0)
+        r = 28.0;
+    id = creature_id(creature);
+    hit.x = hit.y = hit.z = 0.0;
+    if (!g_checkcol((void *)(uintptr_t)VA_WORLDPLANE, a, b, r, &hit, id, 0))
+        return 0;
+    if (dist2xy(&hit, b) <= 8.0 * 8.0) {
+        dz = hit.z - b->z;
+        if (dz < 0.0)
+            dz = -dz;
+        if (dz <= 16.0)
+            return 0;
+        return 1;
+    }
+    return 1;
+}
+
+/* Bow/skill mesh line (FUN_006e18dc with WorldCollision): radius 0 both
+ * ways. SIGHT_Z so dest ground is not the hit. A second shin-height ray
+ * catches a platform lip the chest ray skips (Icarus: NeedMove stopped
+ * at d≈554 / +144 Z with no further atk FindPath). Hits next to the
+ * shooter are the floor underfoot, not a wall. */
+static int sight_ray_hit(void *creature, const FVector *a, const FVector *b,
+                         double zoff, FVector *hit)
+{
+    FVector from, to;
+    int id;
+    if (!g_checkcol || !creature || !a || !b)
+        return 0;
+    from = *a;
+    to = *b;
+    from.z += zoff;
+    to.z += zoff;
+    id = creature_id(creature);
+    hit->x = hit->y = hit->z = 0.0;
+    return g_checkcol((void *)(uintptr_t)VA_WORLDPLANE, &from, &to, 0.0, hit, id,
+                      0)
+               ? 1
+               : 0;
+}
+
+static int sight_hit_is_wall(const FVector *a, const FVector *b, double zoff,
+                             const FVector *hit)
+{
+    double dz, toz;
+    if (dist2xy(hit, a) <= 48.0 * 48.0)
+        return 0;
+    toz = b->z + zoff;
+    if (dist2xy(hit, b) <= ARRIVED * ARRIVED) {
+        dz = hit->z - toz;
+        if (dz < 0.0)
+            dz = -dz;
+        if (dz <= 24.0)
+            return 0;
+    }
+    return 1;
+}
+
+static int sight_blocks(void *creature, const FVector *a, const FVector *b)
+{
+    FVector hit, hit2;
+    if (!g_checkcol || !creature || !a || !b)
+        return 0;
+    if (sight_ray_hit(creature, a, b, 16.0, &hit) &&
+        sight_hit_is_wall(a, b, 16.0, &hit))
+        return 1;
+    if (sight_ray_hit(creature, a, b, SIGHT_Z, &hit) &&
+        sight_hit_is_wall(a, b, SIGHT_Z, &hit))
+        return 1;
+    if (sight_ray_hit(creature, b, a, SIGHT_Z, &hit2) &&
+        sight_hit_is_wall(b, a, SIGHT_Z, &hit2))
+        return 1;
+    return 0;
+}
+
+/* Horizontal rays at the pawn's height. Sloped chest/shin rays to a raised
+ * dest fly over a platform lip (Icarus: last atk d≈517 / +120 Z, then
+ * NeedMove returned in-range and FindPath stopped). */
+static int sight_level_blocks(void *creature, const FVector *a, const FVector *b)
+{
+    FVector to, hit;
+    if (!g_checkcol || !creature || !a || !b)
+        return 0;
+    to = *b;
+    to.z = a->z;
+    if (sight_ray_hit(creature, a, &to, 16.0, &hit) &&
+        sight_hit_is_wall(a, &to, 16.0, &hit))
+        return 1;
+    if (sight_ray_hit(creature, a, &to, SIGHT_Z, &hit) &&
+        sight_hit_is_wall(a, &to, SIGHT_Z, &hit))
+        return 1;
+    return 0;
+}
+
 static int see_clear(void *geo, void *creature, const FVector *a,
                      const FVector *b, double dest_r)
 {
@@ -719,10 +1078,70 @@ static int see_clear(void *geo, void *creature, const FVector *a,
     return !world_blocks(creature, a, b, dest_r);
 }
 
-/* Furthest hop from start that a pawn-width corridor can take.
+static int shot_clear(void *geo, void *creature, const FVector *a,
+                      const FVector *b)
+{
+    (void)geo;
+    if (sight_blocks(creature, a, b))
+        return 0;
+    if (sight_level_blocks(creature, a, b))
+        return 0;
+    return 1;
+}
+
+/* String-pull along an already-offset A* polyline. Fat LOS on top of
+ * WallClearance puts one side-ray in the wall. Mesh world_blocks on
+ * slopes also fails every cell (ground hit), which made stick crawl
+ * 16u hops. Geo center ray only — the polyline already wrapped. */
+static int hop_clear(void *geo, void *creature, const FVector *a,
+                     const FVector *b, double dest_r)
+{
+    (void)creature;
+    (void)dest_r;
+    return los(geo, a, b, NULL);
+}
+
+static int hop_progress(const FVector *start, const FVector *dest,
+                        const FVector *hop)
+{
+    double ds, dh;
+    if (!start || !dest || !hop)
+        return 0;
+    ds = sqrt(dist2xy(start, dest));
+    dh = sqrt(dist2xy(hop, dest));
+    return dh + 8.0 < ds;
+}
+
+/* String-pull / stick hop must be a walk, not a warp. Thin geo LOS can
+ * chord off a cliff or to the other side of a U-turn in a budget-hit
+ * polyline; the pawn then shuttles or drops 1k Z. */
+static int hop_sane(const FVector *start, const FVector *dest,
+                    const FVector *hop)
+{
+    double ds, dh, hz, dz;
+    if (!start || !dest || !hop)
+        return 0;
+    dz = hop->z - start->z;
+    hz = sqrt(dist2xy(start, hop));
+    if (hz > HOP_MAX)
+        return 0;
+    if (hz < 8.0)
+        hz = 8.0;
+    if (dz > hz * HOP_GRADE + 8.0 || -dz > hz * HOP_GRADE + 8.0)
+        return 0;
+    if (dz > (double)UP_STEP + 16.0 || dz < -(double)DOWN_STEP)
+        return 0;
+    ds = sqrt(dist2xy(start, dest));
+    dh = sqrt(dist2xy(hop, dest));
+    if (dh > ds + HOP_DETOUR)
+        return 0;
+    return 1;
+}
+
+/* Furthest hop from start along the stored polyline.
  * Never dest — that chord is the clip. Need at least one intermediate.
- * Stop at the first fat miss: a fat-clear stretch is one hop, not chopped
- * segments, and a later vertex after a fail would cut the corner. */
+ * Stop at the first geo/mesh miss: a later vertex after a fail would
+ * cut the corner. */
 static int first_corner(void *geo, FVector *path, int n, FVector *out,
                         void *creature)
 {
@@ -738,18 +1157,31 @@ static int first_corner(void *geo, FVector *path, int n, FVector *out,
     while (best < n - 1) {
         d2 = dist2xy(&path[0], &path[best]);
         if (d2 >= ARRIVED * ARRIVED &&
-            see_clear(geo, creature, &path[0], &path[best], 16.0))
+            hop_clear(geo, creature, &path[0], &path[best], 16.0) &&
+            hop_sane(&path[0], &path[n - 1], &path[best]) &&
+            !mesh_clips(creature, &path[0], &path[best]))
             break;
         best++;
     }
     if (best >= n - 1)
         return 0;
     for (i = best + 1; i < n - 1; i++) {
-        if (!see_clear(geo, creature, &path[0], &path[i], 16.0))
+        if (!hop_clear(geo, creature, &path[0], &path[i], 16.0))
+            break;
+        if (!hop_sane(&path[0], &path[n - 1], &path[i]))
+            break;
+        if (mesh_clips(creature, &path[0], &path[i]))
             break;
         best = i;
     }
     *out = path[best];
+    /* Last stretch: dest is closer than a bounce hop. Thin geo only;
+     * fat-LOS already failed for this FindPath. */
+    if (dist2xy(&path[0], &path[n - 1]) <= CLOSE_DIST * CLOSE_DIST &&
+        hop_clear(geo, creature, &path[0], &path[n - 1], 16.0) &&
+        hop_progress(&path[0], &path[n - 1], &path[n - 1]) &&
+        !mesh_clips(creature, &path[0], &path[n - 1]))
+        *out = path[n - 1];
     return 1;
 }
 
@@ -915,6 +1347,7 @@ static void read_ini(void)
 
     g_have_sha = 0;
     g_host[0] = 0;
+    QueryPerformanceFrequency(&g_qpfreq);
     if (!ini_path(ini, MAX_PATH))
         return;
 
@@ -930,11 +1363,20 @@ static void read_ini(void)
     g_click = ini_true(val);
     GetPrivateProfileStringW(L"GdPathfind", L"GeoPathFindAction", L"true", val, 32, ini);
     g_action = ini_true(val);
+    GetPrivateProfileStringW(L"GdPathfind", L"GeoPathFindNpc", L"false", val, 32,
+                             ini);
+    g_npc_geo = ini_true(val);
     g_budget = (int)GetPrivateProfileIntW(L"GdPathfind", L"PathFindBudget", 15000, ini);
     if (g_budget < 64)
         g_budget = 64;
     if (g_budget > MAX_NODES - 2)
         g_budget = MAX_NODES - 2;
+    g_npc_budget = (int)GetPrivateProfileIntW(L"GdPathfind", L"PathFindBudgetNpc",
+                                              2000, ini);
+    if (g_npc_budget < 64)
+        g_npc_budget = 64;
+    if (g_npc_budget > MAX_NODES - 2)
+        g_npc_budget = MAX_NODES - 2;
     g_clearance = (int)GetPrivateProfileIntW(L"GdPathfind", L"WallClearance",
                                              CLEARANCE, ini);
     if (g_clearance < 0)
@@ -994,7 +1436,7 @@ static int greedy_step(void *geo, const FVector *start, const FVector *dest,
     for (i = 0; i < 8; i++) {
         if (!step_ok(geo, start, sgx + dx8[i], sgy + dy8[i], &to))
             continue;
-        if (world_blocks(creature, start, &to, 16.0))
+        if (mesh_clips(creature, start, &to))
             continue;
         h = octile(gx_of((int)to.x) - tgx, gy_of((int)to.y) - tgy);
         if (hx * (double)dx8[i] + hy * (double)dy8[i] < 0.0)
@@ -1071,6 +1513,7 @@ static void stick_clear(void *creature)
         st->hx = 0.0;
         st->hy = 0.0;
         st->side = 0;
+        st->block_until = 0;
     }
     LeaveCriticalSection(&g_stick_cs);
 }
@@ -1078,31 +1521,35 @@ static void stick_clear(void *creature)
 static void stick_copy_path(Stick *st, Scratch *s, const FVector *dest,
                             const FVector *hop)
 {
-    int n, i, best;
+    int n, i, best, out;
     double b2, d2;
     st->path_n = 0;
     st->idx = 1;
     if (!s || s->path_n < 3 || dist2xy(&s->path[s->path_n - 1], dest) > DEST_MATCH)
         return;
     n = s->path_n;
-    if (n > STICK_PATH) {
-        memcpy(st->path, s->path, (STICK_PATH - 1) * sizeof(FVector));
-        st->path[STICK_PATH - 1] = s->path[s->path_n - 1];
-        n = STICK_PATH;
-    } else {
-        memcpy(st->path, s->path, n * sizeof(FVector));
-    }
-    st->path_n = n;
     best = 1;
     b2 = 1.0e300;
     for (i = 1; i < n - 1; i++) {
-        d2 = dist2xy(&st->path[i], hop);
+        d2 = dist2xy(&s->path[i], hop);
         if (d2 < b2) {
             b2 = d2;
             best = i;
         }
     }
-    st->idx = best;
+    /* Keep the unused tail from the hop, not the prefix already behind
+     * the pawn. Truncating from path[0] left [last-cell, dest] on long
+     * wall routes and forced a full re-A* every ~2k units. */
+    if (best < 1)
+        best = 1;
+    out = 0;
+    st->path[out++] = (best > 1) ? s->path[best - 1] : s->path[0];
+    for (i = best; i < n - 1 && out < STICK_PATH - 1; i++)
+        st->path[out++] = s->path[i];
+    if (out < STICK_PATH)
+        st->path[out++] = s->path[n - 1];
+    st->path_n = out;
+    st->idx = (out > 2) ? 1 : 0;
 }
 
 static int hop_side(const FVector *start, const FVector *dest, const FVector *hop)
@@ -1114,6 +1561,51 @@ static int hop_side(const FVector *start, const FVector *dest, const FVector *ho
     if (c < -SIDE_DEAD)
         return -1;
     return 0;
+}
+
+/* ret=2 (and 0) make CMoveAction / CMoveToTargetAction walk dest.
+ * 16:05 stuck ret=2 still moved 500u into the mountain. Steer to here. */
+static int hold_here(const FVector *start, FVector *out)
+{
+    if (!start || !out)
+        return 0;
+    *out = *start;
+    return 1;
+}
+
+static void stick_block(void *creature, const FVector *dest)
+{
+    Stick *st;
+    if (!creature || !dest || !g_stick_init)
+        return;
+    EnterCriticalSection(&g_stick_cs);
+    st = &g_stick[stick_slot(creature)];
+    st->creature = creature;
+    st->dest = *dest;
+    st->valid = 0;
+    st->path_n = 0;
+    st->block_until = GetTickCount() + FAIL_MS;
+    LeaveCriticalSection(&g_stick_cs);
+}
+
+static int stick_blocked(void *creature, const FVector *dest)
+{
+    Stick *st;
+    DWORD now, left;
+    int yes = 0;
+    if (!creature || !dest || !g_stick_init)
+        return 0;
+    now = GetTickCount();
+    EnterCriticalSection(&g_stick_cs);
+    st = &g_stick[stick_slot(creature)];
+    if (st->creature == creature && st->block_until &&
+        dist2xy(&st->dest, dest) <= DEST_MATCH) {
+        left = st->block_until - now;
+        if (left && left < (DWORD)FAIL_MS + 2000u)
+            yes = 1;
+    }
+    LeaveCriticalSection(&g_stick_cs);
+    return yes;
 }
 
 static void stick_drop_path(void *creature)
@@ -1174,7 +1666,9 @@ static int pick_hop(void *geo, FVector *path, int n, FVector *out,
     int i, side, hs;
     FVector origin;
     if (first_corner(geo, path, n, out, creature) &&
-        hop_committed(creature, start, dest, out))
+        hop_committed(creature, start, dest, out) &&
+        hop_sane(start, dest, out) &&
+        !mesh_clips(creature, start, out))
         return 1;
     if (!stick_commit(creature, dest, &side, &origin) || !side || n < 3)
         return 0;
@@ -1184,7 +1678,11 @@ static int pick_hop(void *geo, FVector *path, int n, FVector *out,
         hs = hop_side(&origin, dest, &path[i]);
         if (hs && hs != side)
             continue;
-        if (!see_clear(geo, creature, start, &path[i], 16.0))
+        if (!hop_clear(geo, creature, start, &path[i], 16.0))
+            continue;
+        if (!hop_sane(start, dest, &path[i]))
+            continue;
+        if (mesh_clips(creature, start, &path[i]))
             continue;
         *out = path[i];
         return 1;
@@ -1299,7 +1797,11 @@ static int stick_follow(void *geo, void *creature, const FVector *start,
     }
 
     if (d > ARRIVED) {
-        if (world_blocks(creature, start, &local.hop, 16.0)) {
+        if (mesh_clips(creature, start, &local.hop)) {
+            stick_drop_path(creature);
+            return 0;
+        }
+        if (!hop_sane(start, dest, &local.hop)) {
             stick_drop_path(creature);
             return 0;
         }
@@ -1330,7 +1832,19 @@ static int stick_follow(void *geo, void *creature, const FVector *start,
         for (i = best; i < local.path_n && n < STICK_PATH; i++)
             tmp[n++] = local.path[i];
         if (first_corner(geo, tmp, n, out, creature) &&
-            hop_committed(creature, start, dest, out)) {
+            hop_committed(creature, start, dest, out) &&
+            hop_sane(start, dest, out) &&
+            !mesh_clips(creature, start, out)) {
+            stick_update_hop(creature, start, out, best, 1.0e9);
+            return 1;
+        }
+        /* String-pull failed (corner). Keep the next polyline vertex
+         * instead of dropping the path and re-running A*. */
+        if (hop_clear(geo, creature, start, &local.path[best], 16.0) &&
+            hop_committed(creature, start, dest, &local.path[best]) &&
+            hop_sane(start, dest, &local.path[best]) &&
+            !mesh_clips(creature, start, &local.path[best])) {
+            *out = local.path[best];
             stick_update_hop(creature, start, out, best, 1.0e9);
             return 1;
         }
@@ -1347,8 +1861,8 @@ static int stick_follow(void *geo, void *creature, const FVector *start,
 }
 
 /* Stock NeedMove is XY range only. Bow/talk then OnEnds at attack range
- * through a wall. Keep moving until geo corridor AND world mesh to the
- * target are both clear. */
+ * through a wall or a slope. Keep moving until geo corridor AND the
+ * chest-height mesh shot to the target are both clear. */
 static unsigned char FASTCALL Hook_NeedMove(void *creature, void *target,
                                             double range)
 {
@@ -1356,10 +1870,11 @@ static unsigned char FASTCALL Hook_NeedMove(void *creature, void *target,
     void *geo, **vt, *share;
     FVector a, b, tmp;
     GetPos_fn getpos;
-    double dest_r;
 
     if (!g_orig_need)
         return 1;
+    if (!creature_is_user(creature) && !g_npc_geo)
+        return g_orig_need(creature, target, range);
     need = g_orig_need(creature, target, range);
     if (need)
         return need;
@@ -1391,10 +1906,12 @@ static unsigned char FASTCALL Hook_NeedMove(void *creature, void *target,
     b = tmp;
     if (dist2xy(&a, &b) < LOS_CLOSE * LOS_CLOSE)
         return 0;
-    dest_r = creature_radius(target);
-    if (dest_r < 8.0)
-        dest_r = 8.0;
-    if (see_clear(geo, creature, &a, &b, dest_r))
+    /* Landscape slopes are not in CheckCollision. Mesh rays said clear at
+     * d≈508 / +128 Z (Icarus) while bow LOS was still blocked. Keep closing
+     * until the pawn is near the same height or on top of the target. */
+    if (b.z - a.z > 24.0 && dist2xy(&a, &b) > ARRIVED * ARRIVED)
+        return 1;
+    if (shot_clear(geo, creature, &a, &b))
         return 0;
     return 1;
 }
@@ -1418,77 +1935,229 @@ static int FASTCALL Hook_FindPath(
     void *geo;
     FVector last;
     Scratch *s;
-    int n;
-    double hx, hy;
-    if (!g_orig)
-        return 2;
-    if (!geo_enabled_for(PF_RETURN_ADDR()))
+    int n, timed, ret, expn, pathn, action, pf_budget, reached;
+    double hx, hy, d2;
+    const wchar_t *kind;
+    long astar_us;
+    LARGE_INTEGER t0, t1, a0, a1;
+    uintptr_t ra;
+
+    timed = g_log;
+    ret = 2;
+    expn = 0;
+    pathn = 0;
+    action = 0;
+    astar_us = 0;
+    kind = L"?";
+    ra = PF_RETURN_ADDR();
+    if (g_image && ra >= g_image) {
+        unsigned rva = (unsigned)(ra - g_image);
+        if ((rva >= RVA_TARGETACTION_LO && rva < RVA_TARGETACTION_HI) ||
+            (rva >= RVA_TARGET_VEHICLE_LO && rva < RVA_TARGET_VEHICLE_HI))
+            action = 1;
+    }
+    if (timed)
+        QueryPerformanceCounter(&t0);
+
+    if (!g_orig) {
+        kind = L"none";
+        ret = 2;
+        goto done;
+    }
+    if (!creature_is_user(creature) && !g_npc_geo)
         return g_orig(world, start, dest, out, budget, creature);
+    if (!geo_enabled_for(ra)) {
+        kind = L"stock";
+        ret = g_orig(world, start, dest, out, budget, creature);
+        goto done;
+    }
     geo = geo_ptr();
-    if (!geo || !start || !dest || !out)
-        return g_orig(world, start, dest, out, budget, creature);
-    if (see_clear(geo, creature, start, dest, 16.0)) {
-        stick_clear(creature);
-        if (!los(geo, start, dest, &last))
-            return g_orig(world, start, dest, out, budget, creature);
-        *out = last;
-        return 0;
+    if (!geo || !start || !dest || !out) {
+        kind = L"stock";
+        ret = g_orig(world, start, dest, out, budget, creature);
+        goto done;
+    }
+    {
+        if (action) {
+            /* Raised dest: sloped shot rays clear over a lip while bow LOS
+             * does not. Never beeline; A* the ramp. */
+            if (dest->z - start->z <= 24.0 &&
+                shot_clear(geo, creature, start, dest)) {
+                stick_clear(creature);
+                if (!los(geo, start, dest, &last)) {
+                    kind = L"stock";
+                    ret = g_orig(world, start, dest, out, budget, creature);
+                    goto done;
+                }
+                *out = last;
+                kind = L"straight";
+                ret = 0;
+                goto done;
+            }
+        } else if (see_clear(geo, creature, start, dest, 16.0)) {
+            stick_clear(creature);
+            if (!los(geo, start, dest, &last)) {
+                kind = L"stock";
+                ret = g_orig(world, start, dest, out, budget, creature);
+                goto done;
+            }
+            *out = last;
+            kind = L"straight";
+            ret = 0;
+            goto done;
+        }
+    }
+    if (stick_blocked(creature, dest)) {
+        hold_here(start, out);
+        kind = L"stuck";
+        ret = 1;
+        goto done;
+    }
+    /* Click on a wall edge (dest closer to a wall than WallClearance) and
+     * already in that last stretch: walk dest, do not wrap/weave. A dest
+     * through a wall still wraps — last will not reach dest. */
+    if (g_clearance > 0 &&
+        dist2xy(start, dest) <= (double)g_clearance * (double)g_clearance &&
+        wall_within_clearance(geo, dest)) {
+        last = *start;
+        if (move3(geo, start, dest, MAX_STRAIGHT, &last) &&
+            dist2xy(&last, dest) <= ARRIVED * ARRIVED &&
+            !mesh_clips(creature, start, &last)) {
+            stick_clear(creature);
+            *out = last;
+            kind = L"edge";
+            ret = 0;
+            goto done;
+        }
+    }
+    /* Fat corridor fails in a doorway / next to a wall for the last few
+     * cells. Full A* then burns the budget and hops bounce (hd > d). */
+    if (dist2xy(start, dest) <= CLOSE_DIST * CLOSE_DIST) {
+        last = *start;
+        if (los(geo, start, dest, &last) &&
+            dist2xy(&last, dest) <= ARRIVED * ARRIVED &&
+            !mesh_clips(creature, start, dest)) {
+            stick_clear(creature);
+            *out = last;
+            kind = L"close";
+            ret = 0;
+            goto done;
+        }
+        last = *start;
+        if (move3(geo, start, dest, CLOSE_DIST + 16.0, &last) &&
+            dist2xy(start, &last) >= MIN_HOP * MIN_HOP &&
+            hop_sane(start, dest, &last) &&
+            !mesh_clips(creature, start, &last)) {
+            stick_clear(creature);
+            *out = last;
+            if (dist2xy(&last, dest) <= ARRIVED * ARRIVED) {
+                kind = L"close";
+                ret = 0;
+            } else {
+                kind = L"close";
+                ret = 1;
+            }
+            goto done;
+        }
+        if (greedy_step(geo, start, dest, out, 0.0, 0.0, creature) &&
+            hop_progress(start, dest, out) &&
+            hop_sane(start, dest, out) &&
+            !mesh_clips(creature, start, out)) {
+            stick_clear(creature);
+            kind = L"close";
+            ret = 1;
+            goto done;
+        }
+        /* Attack dest still above us (Icarus slope): do not fail-hold inside
+         * CLOSE_DIST — that stopped routing at d≈508 while LOS was still
+         * blocked by landscape the mesh does not contain. */
+        if (!(action && dest->z - start->z > 24.0)) {
+            stick_clear(creature);
+            hold_here(start, out);
+            kind = L"fail";
+            ret = 1;
+            goto done;
+        }
     }
     if (stick_follow(geo, creature, start, dest, out) &&
         hop_committed(creature, start, dest, out)) {
-        if (g_log)
-            OutputDebugStringW(L"GdPathfind: stick\n");
-        return 1;
+        kind = L"stick";
+        ret = 1;
+        goto done;
     }
     s = scratch_get();
     if (s && continue_path(geo, s, start, dest, creature, out) &&
         hop_committed(creature, start, dest, out)) {
+        pathn = s->path_n;
         stick_save(creature, start, dest, out, s);
-        if (g_log)
-            OutputDebugStringW(L"GdPathfind: continue\n");
-        return 1;
+        kind = L"continue";
+        ret = 1;
+        goto done;
+    }
+    d2 = dist2xy(start, dest);
+    /* Geo A* is local. 17:22 5km clicks ran 150–278ms A* then FAIL_MS hold. */
+    if (d2 > GEO_RANGE * GEO_RANGE) {
+        n = g_orig(world, start, dest, out, budget, creature);
+        if (n == 1 && dist2xy(start, out) >= MIN_HOP * MIN_HOP) {
+            stick_save(creature, start, dest, out, NULL);
+            kind = L"pathnode";
+            ret = 1;
+            goto done;
+        }
+        kind = L"stock";
+        ret = n;
+        goto done;
     }
     hx = 0.0;
     hy = 0.0;
     stick_heading(creature, dest, &hx, &hy);
-    n = astar(geo, start, dest, g_budget, hx, hy, creature);
+    pf_budget = creature_is_user(creature) ? g_budget : g_npc_budget;
+    if (d2 <= 192.0 * 192.0 && pf_budget > LOCAL_ASTAR)
+        pf_budget = LOCAL_ASTAR;
+    if (timed)
+        QueryPerformanceCounter(&a0);
+    n = astar(geo, start, dest, pf_budget, hx, hy, creature);
+    if (timed) {
+        QueryPerformanceCounter(&a1);
+        astar_us = qpc_us(&a0, &a1);
+    }
     s = scratch_get();
-    if (n >= 2 && s &&
+    if (s) {
+        expn = s->n;
+        pathn = s->path_n;
+    }
+    /* DEST_MATCH 48 treated a 17u leftover as arrived on a budget-miss path. */
+    reached = (s && s->path_n >= 2 &&
+               dist2xy(&s->path[s->path_n - 1], dest) <= ARRIVED * ARRIVED);
+    if (n >= 2 && s && reached &&
         pick_hop(geo, s->path, s->path_n, out, creature, start, dest)) {
         stick_save(creature, start, dest, out, s);
-    if (g_log)
-        OutputDebugStringW(L"GdPathfind: routed\n");
-        return 1;
+        kind = L"routed";
+        ret = 1;
+        goto done;
     }
-    /* Pathnode fallback only if it also returns a waypoint. Return 0 here
-     * makes CMoveToTargetAction walk a straight line at the NPC/mob. */
+    /* Pathnode once. No greedy 16u step — that re-triggers A* forever. */
     n = g_orig(world, start, dest, out, budget, creature);
-    if (n == 1 && hop_committed(creature, start, dest, out) &&
-        !world_blocks(creature, start, out, 16.0)) {
+    if (n == 1 && dist2xy(start, out) >= MIN_HOP * MIN_HOP &&
+        hop_committed(creature, start, dest, out)) {
         stick_save(creature, start, dest, out, NULL);
-        return 1;
+        kind = L"pathnode";
+        ret = 1;
+        goto done;
     }
-    if (greedy_step(geo, start, dest, out, hx, hy, creature) &&
-        dist2xy(start, out) >= MIN_HOP * MIN_HOP) {
-        if (hop_committed(creature, start, dest, out))
-            stick_save(creature, start, dest, out, NULL);
-        if (g_log)
-            OutputDebugStringW(L"GdPathfind: greedy\n");
-        return 1;
+    stick_block(creature, dest);
+    hold_here(start, out);
+    kind = L"stuck";
+    ret = 1;
+done:
+    if (timed) {
+        long tot;
+        QueryPerformanceCounter(&t1);
+        tot = qpc_us(&t0, &t1);
+        pf_note(creature, kind, ret, tot, astar_us, expn, pathn, action,
+                start, dest, (ret == 2) ? NULL : out);
     }
-    {
-        int side = 0;
-        stick_commit(creature, dest, &side, NULL);
-        if (side_step(geo, creature, start, dest, out, side) &&
-            dist2xy(start, out) >= MIN_HOP * MIN_HOP) {
-            stick_save(creature, start, dest, out, NULL);
-            if (g_log)
-                OutputDebugStringW(L"GdPathfind: side\n");
-            return 1;
-        }
-    }
-    /* Keep heading/side so the next tick does not flip around a post. */
-    return 2;
+    return ret;
 }
 
 /* Pull the next SetMoving in to LEAD_MS before the waypoint so FindPath
@@ -1650,9 +2319,11 @@ static int install_hook(void)
     uintptr_t base = (uintptr_t)GetModuleHandleW(NULL);
     uintptr_t back;
     g_image = base;
+    QueryPerformanceFrequency(&g_qpfreq);
     g_ms = (MoveStraight3_fn)(base + RVA_MOVESTRAIGHT3);
     g_getmgr = (GetMgr_fn)(base + RVA_GETMGR);
     g_checkcol = (CheckCollision_fn)(base + RVA_CHECKCOLLISION);
+    g_clog_add = (CLogAdd_fn)(base + RVA_CLOG_ADD);
     target = (unsigned char *)(base + RVA_FINDPATH);
     memcpy(g_tramp, target, STOLEN);
     g_tramp[STOLEN + 0] = 0xFF;
@@ -1761,18 +2432,19 @@ static DWORD WINAPI init_thread(LPVOID p)
     (void)p;
     Sleep(200);
     read_ini();
+    g_clog_add = (CLogAdd_fn)((uintptr_t)GetModuleHandleW(NULL) + RVA_CLOG_ADD);
     if (!host_ok() || !hash_ok()) {
-        OutputDebugStringW(L"GdPathfind: host or hash mismatch, idle\n");
+        clog_print(L"GdPathfind: host or hash mismatch, idle");
         return 0;
     }
     if (!g_click && !g_action) {
-        OutputDebugStringW(L"GdPathfind: GeoPathFind and GeoPathFindAction off, idle\n");
+        clog_print(L"GdPathfind: GeoPathFind and GeoPathFindAction off, idle");
         return 0;
     }
     if (install_hook()) {
         InterlockedExchange(&g_ready, 1);
         if (g_log)
-            OutputDebugStringW(L"GdPathfind: hook installed\n");
+            clog_print(L"GdPathfind: hook installed");
     }
     return 0;
 }

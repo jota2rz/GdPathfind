@@ -70,9 +70,12 @@ straight at the target.
 Hops exist only where a chord would clip. A fat-clear corridor is one move.
 
 Skill/attack LOS is `CWorldPlaneCollision::CheckCollision` (mesh), not geo.
-Geo can chord through a building the mesh still blocks — with
-`GeoPathFindAction`, NeedMove does not stop and FindPath does not return 0
-until that mesh ray is clear.
+Geo can chord through a building or a slope the mesh still blocks. With
+`GeoPathFindAction`, NeedMove and target FindPath use a chest-height thin
+mesh ray (same two-way radius-0 test as `WorldCollision` skills). A slope
+hit in front of the NPC is a block, not “reached the body.” Click movement
+still uses a feet/pawn-width walk test. NeedMove does not stop and FindPath
+does not return 0 until that shot line is clear.
 
 ## Lookahead
 
@@ -100,11 +103,13 @@ Section `[GdPathfind]`. Booleans accept `true`, `1`, or `yes`
 | --- | --- | --- |
 | `Host` | `L2Server.exe` | Host exe basename (case-insensitive). Wrong name = idle. |
 | `HostSha256` | *(required)* | SHA-256 of that exe, 64 hex digits. Spaces and dashes ignored. Wrong hash = idle. Update after replacing `L2Server.exe`. |
-| `GeoPathFind` | `true` | Geo routing for **click / normal movement**. |
-| `GeoPathFindAction` | `true` | Geo routing for **NPC double-click, talk, and attack**. |
+| `GeoPathFind` | `true` | Geo routing for **player click / CMoveAction**. |
+| `GeoPathFindNpc` | `false` | Geo routing for NPC SuperPoint / walk-to-point and NPC attack. `false` = stock pathnode (recommended: NPC ticks at `PathFindBudget` stall the world thread). |
+| `GeoPathFindAction` | `true` | Geo routing for **player double-click, talk, and attack** (`CMoveToTargetAction`). |
 | `PathFindBudget` | `15000` | Geo-cell A\* expansions per FindPath (not world units, not pathnode pops). Clamped to 64–16382. Raise for longer geo routes; if A\* still cannot finish, that call uses pathnode. |
-| `WallClearance` | `24` | World units hops are pushed off blocked neighbors. Stops the client scraping a wall and warping to the dest. `0` = cell centers. Clamped to 0–64. Raise if you still clip; lower if tight doorways get skipped. |
-| `GeoPathFindLog` | `0` | `0` = quiet. Non-zero = `OutputDebugStringW` traces (`stick` / `continue` / `routed` / `greedy` / `side`). |
+| `PathFindBudgetNpc` | `2000` | NPC / non-user A\* cap. Users keep `PathFindBudget`. |
+| `WallClearance` | `24` | World units hops are pushed off blocked neighbors. Stops the client scraping a wall and warping to the dest. `0` = cell centers. Clamped to 0–64. Raise if you still clip; lower if tight doorways get skipped. The **last hop is not offset** when the click dest is already within this many units of a wall. |
+| `GeoPathFindLog` | `0` | `0` = quiet. Non-zero = `CLog::Add` (L2Server console and L2LogD `log\system\*-server-system*.log`). Slow FindPath (≥2ms total or ≥1ms A\*) logs immediately with `from` / `dest` / `hop`. Every user hop that is not fat-straight also logs (`kind`, `click`/`atk`, creature `id`, path length, XY `d` and hop `hd`). A summary (avg/max, user vs npc counts) every 50 calls or 5s. Fast NPC ticks are not detailed. |
 
 Stock keys that are **not** in this file:
 
